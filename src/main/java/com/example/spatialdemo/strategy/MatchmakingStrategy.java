@@ -5,6 +5,12 @@ import com.example.spatialdemo.model.User;
 import java.util.List;
 
 public interface MatchmakingStrategy {
-    String getAlgorithmName();
+    String getSpatialMethodName();
+    String getSortMethodName();
+
+    default String getAlgorithmName() {
+        return getSpatialMethodName() + " [" + getSortMethodName() + "]";
+    }
+
     List<MatchResult> findMatches(List<User> users);
 }

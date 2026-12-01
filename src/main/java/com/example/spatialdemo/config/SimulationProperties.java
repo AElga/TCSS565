@@ -9,7 +9,6 @@ public record SimulationProperties(
         double mapSize,
         double spatialThreshold,
         double timeThreshold,
-        double rtreeBuffer,
         double maxDepartureTime,
         double minDeadlineOffset,
         double maxDeadlineOffset,

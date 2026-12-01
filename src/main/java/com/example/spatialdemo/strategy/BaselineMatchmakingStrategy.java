@@ -8,22 +8,28 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-public record BaselineMatchmakingStrategy(double spatialThreshold,
-                                          double timeThreshold,
-                                          int vehicleCapacity) implements MatchmakingStrategy {
+public record BaselineMatchmakingStrategy(
+        double spatialThreshold,
+        double timeThreshold,
+        int vehicleCapacity,
+        CandidateSorter sorter
+) implements MatchmakingStrategy {
 
     @Override
-    public String getAlgorithmName() {
-        return "Exhaustive Driver-Passenger Scan";
+    public String getSpatialMethodName() {
+        return "Brute-Force Array";
+    }
+
+    @Override
+    public String getSortMethodName() {
+        return sorter.getSortName();
     }
 
     @Override
     public List<MatchResult> findMatches(List<User> potentialRiders) {
         List<MatchResult> results = new ArrayList<>();
         int maxPassengerSeats = Math.max(0, vehicleCapacity - 1);
-        if (maxPassengerSeats == 0) {
-            return results;
-        }
+        if (maxPassengerSeats == 0) return results;
 
         Set<String> matchedIds = new HashSet<>();
         List<User> drivers = potentialRiders.stream().filter(User::isDriver).toList();
@@ -31,28 +37,36 @@ public record BaselineMatchmakingStrategy(double spatialThreshold,
         for (User driver : drivers) {
             if (matchedIds.contains(driver.id())) continue;
 
-            int currentCapacity = maxPassengerSeats;
-            boolean driverMatched = false;
-
+            List<MatchCandidate> validCandidates = new ArrayList<>();
             for (User rider : potentialRiders) {
-                if (rider.id().equals(driver.id())) continue;
-                if (matchedIds.contains(rider.id())) continue;
-                if (currentCapacity <= 0) break;
+                if (rider.id().equals(driver.id()) || matchedIds.contains(rider.id())) continue;
 
-                double destDist = driver.currentDestinationCoordinate().distanceTo(rider.currentDestinationCoordinate());
-                double origDist = driver.origin().distanceTo(rider.origin());
-                double timeDiff = Math.abs(driver.departureTime() - rider.departureTime());
-
-                if (destDist <= spatialThreshold && origDist <= spatialThreshold && timeDiff <= timeThreshold) {
-                    double score = 1.0 / (1.0 + origDist + destDist + timeDiff);
-                    results.add(new MatchResult(driver.id(), rider.id(), score, origDist, getAlgorithmName()));
-                    matchedIds.add(rider.id());
-                    currentCapacity--;
-                    driverMatched = true;
+                MatchCandidate candidate = sorter.evaluate(driver, rider, spatialThreshold, timeThreshold);
+                if (candidate != null) {
+                    validCandidates.add(candidate);
                 }
             }
 
-            if (driverMatched) {
+            sorter.sort(validCandidates);
+
+            int seatsFilled = 0;
+            for (MatchCandidate mc : validCandidates) {
+                if (seatsFilled >= maxPassengerSeats) break;
+                results.add(new MatchResult(
+                        driver.id(),
+                        mc.rider().id(),
+                        mc.origDist(),
+                        mc.avgStopDist(),
+                        mc.totalDist(),
+                        mc.timeDiff(),
+                        mc.sharedLegs(),
+                        getAlgorithmName()
+                ));
+                matchedIds.add(mc.rider().id());
+                seatsFilled++;
+            }
+
+            if (seatsFilled > 0) {
                 matchedIds.add(driver.id());
             }
         }

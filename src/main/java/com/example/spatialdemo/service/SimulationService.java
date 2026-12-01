@@ -95,8 +95,8 @@ public class SimulationService {
         final int totalLegs;
         int completedLegs = 0;
         boolean hasCompleted = false;
-        final List<Double> legPreferenceScores = new ArrayList<>();
         boolean wasCarpooled = false;
+        double accumulatedWaitTime = 0.0;
 
         int currentPassengersCount = 0;
         boolean isRidingAsPassenger = false;
@@ -111,7 +111,7 @@ public class SimulationService {
             this.totalLegs = user.itinerary().size();
         }
 
-        void advanceLeg(double preferenceScore, boolean carpooled, double cycleDuration) {
+        void advanceLeg(boolean carpooled, double cycleDuration) {
             if (!remainingItinerary.isEmpty()) {
                 Stop completedStop = remainingItinerary.removeFirst();
                 currentLocation = completedStop.node();
@@ -120,7 +120,6 @@ public class SimulationService {
                         completedStop.latestDeadline()
                 );
                 completedLegs++;
-                legPreferenceScores.add(preferenceScore);
                 if (carpooled) {
                     this.wasCarpooled = true;
                 }
@@ -132,7 +131,7 @@ public class SimulationService {
 
                 for (ParticipantState passenger : new ArrayList<>(passengersOnBoard)) {
                     passenger.currentLocation = this.currentLocation;
-                    passenger.advanceLeg(preferenceScore, true, cycleDuration);
+                    passenger.advanceLeg(true, cycleDuration);
                     passenger.currentEffectiveDepartureTime = this.currentEffectiveDepartureTime;
 
                     if (driverFinished || passenger.hasCompleted || passenger.remainingItinerary.isEmpty()) {
@@ -163,7 +162,8 @@ public class SimulationService {
     }
 
     public SimulationMetrics runSimulation(MatchmakingStrategy strategy, List<User> users) {
-        long startTime = System.currentTimeMillis();
+        long simStartMs = System.currentTimeMillis();
+        long strategyTimeNs = 0L;
 
         double dispatchHorizon = properties.simulationHorizon();
         double maxTravelHorizon = dispatchHorizon * 5;
@@ -208,10 +208,12 @@ public class SimulationService {
                             .map(ParticipantState::toLegSnapshot)
                             .toList();
 
+                    long t0 = System.nanoTime();
                     List<MatchResult> cycleMatches = strategy.findMatches(legUsers);
+                    strategyTimeNs += (System.nanoTime() - t0);
 
                     Set<String> matchedIdsThisCycle = new HashSet<>();
-                    Map<ParticipantState, Double> matchedDriverScores = new LinkedHashMap<>();
+                    Set<ParticipantState> matchedDrivers = new LinkedHashSet<>();
 
                     for (MatchResult match : cycleMatches) {
                         ParticipantState driverState = stateById.get(match.driverId());
@@ -223,31 +225,33 @@ public class SimulationService {
                                 && !driverState.isRidingAsPassenger
                                 && !passengerState.isRidingAsPassenger
                                 && !matchedIdsThisCycle.contains(passengerState.baseUser.id())
-                                && !matchedDriverScores.containsKey(passengerState)
+                                && !matchedDrivers.contains(passengerState)
                                 && driverState.currentPassengersCount < maxPassengerSeats) {
 
                             allMatches.add(match);
                             matchedIdsThisCycle.add(match.driverId());
                             matchedIdsThisCycle.add(match.passengerId());
 
+                            double waitTime = Math.max(0.0, currentTime - passengerState.currentEffectiveDepartureTime);
+                            passengerState.accumulatedWaitTime += waitTime;
+
                             driverState.passengersOnBoard.add(passengerState);
                             driverState.currentPassengersCount++;
                             passengerState.isRidingAsPassenger = true;
                             passengerState.driverHost = driverState;
 
-                            matchedDriverScores.merge(driverState, match.matchScore(), Math::min);
+                            matchedDrivers.add(driverState);
                         }
                     }
 
-                    for (Map.Entry<ParticipantState, Double> entry : matchedDriverScores.entrySet()) {
-                        entry.getKey().advanceLeg(entry.getValue(), true, cycleDuration);
+                    for (ParticipantState driverState : matchedDrivers) {
+                        driverState.advanceLeg(true, cycleDuration);
                         totalVehiclesUsed++;
                     }
 
                     for (ParticipantState state : eligibleStates) {
                         if (!matchedIdsThisCycle.contains(state.baseUser.id()) && state.baseUser.isDriver()) {
-                            double soloPreferenceScore = 1.0;
-                            state.advanceLeg(soloPreferenceScore, false, cycleDuration);
+                            state.advanceLeg(false, cycleDuration);
                             totalVehiclesUsed++;
                         }
                     }
@@ -255,84 +259,62 @@ public class SimulationService {
             }
         }
 
-        for (ParticipantState state : states) {
-            while (state.legPreferenceScores.size() < state.totalLegs) {
-                state.legPreferenceScores.add(0.0);
-            }
-        }
-
-        long endTime = System.currentTimeMillis();
-        long executionTime = endTime - startTime;
+        long totalSimTimeMs = System.currentTimeMillis() - simStartMs;
 
         int totalUsers = users.size();
         int totalDrivers = (int) users.stream().filter(User::isDriver).count();
         int totalPassengers = totalUsers - totalDrivers;
 
-        int completedCount = (int) states.stream().filter(s -> s.hasCompleted).count();
-        int strandedCount = (int) states.stream()
-                .filter(s -> !s.hasCompleted && !s.baseUser.isDriver())
+        int completedUsers = (int) states.stream().filter(s -> s.hasCompleted).count();
+        int completedDrivers = (int) states.stream().filter(s -> s.hasCompleted && s.baseUser.isDriver()).count();
+        int completedPassengers = completedUsers - completedDrivers;
+
+        int soloOnlyDrivers = (int) states.stream()
+                .filter(s -> s.baseUser.isDriver() && s.hasCompleted && !s.wasCarpooled)
+                .count();
+        int carpoolDrivers = (int) states.stream()
+                .filter(s -> s.baseUser.isDriver() && s.hasCompleted && s.wasCarpooled)
                 .count();
 
-        double matchPercentage = totalUsers > 0 ? ((double) completedCount / totalUsers) * 100.0 : 0.0;
-
-        double averageUserPreferenceScore = states.stream()
-                .flatMapToDouble(s -> s.legPreferenceScores.stream().mapToDouble(Double::doubleValue))
-                .average()
-                .orElse(0.0);
-
-        double averageCompletedPreferenceScore = states.stream()
-                .filter(s -> s.hasCompleted)
-                .flatMapToDouble(s -> s.legPreferenceScores.stream().mapToDouble(Double::doubleValue))
-                .average()
-                .orElse(0.0);
-
-        double averageCarpoolPreferenceScore = states.stream()
-                .filter(s -> s.wasCarpooled)
-                .flatMapToDouble(s -> s.legPreferenceScores.stream().mapToDouble(Double::doubleValue))
-                .average()
-                .orElse(0.0);
-
-        int independentCompletionCount = (int) states.stream().filter(s -> s.hasCompleted && !s.wasCarpooled).count();
-        int carpoolCompletionCount = (int) states.stream().filter(s -> s.hasCompleted && s.wasCarpooled).count();
+        int neverMatchedPassengers = (int) states.stream()
+                .filter(s -> !s.baseUser.isDriver() && s.completedLegs == 0)
+                .count();
+        int partiallyStrandedPassengers = (int) states.stream()
+                .filter(s -> !s.baseUser.isDriver() && s.completedLegs > 0 && !s.hasCompleted)
+                .count();
 
         int totalLegsAttempted = states.stream().mapToInt(s -> s.totalLegs).sum();
         int totalLegsCompleted = states.stream().mapToInt(s -> s.completedLegs).sum();
-        double legCompletionPercentage = totalLegsAttempted > 0 ? ((double) totalLegsCompleted / totalLegsAttempted) * 100.0 : 0.0;
 
-        double averageVehicleOccupancy = totalVehiclesUsed > 0
-                ? (double) totalLegsCompleted / totalVehiclesUsed
-                : 0.0;
-        double resourceSavingsPercentage = totalLegsCompleted > 0
-                ? (1.0 - ((double) totalVehiclesUsed / totalLegsCompleted)) * 100.0
-                : 0.0;
-
-        double averageDetourDistance = allMatches.isEmpty() ? 0.0 : allMatches.stream()
-                .mapToDouble(MatchResult::detourDistance)
-                .average()
-                .orElse(0.0);
+        double totalOriginDetour = allMatches.stream().mapToDouble(MatchResult::originDistance).sum();
+        double totalDestDeviation = allMatches.stream().mapToDouble(MatchResult::destinationDistance).sum();
+        double totalTimeDiff = allMatches.stream().mapToDouble(MatchResult::departureTimeDifference).sum();
+        double totalPassengerWaitTime = states.stream().mapToDouble(s -> s.accumulatedWaitTime).sum();
 
         return new SimulationMetrics(
                 strategy.getAlgorithmName(),
+                strategy.getSpatialMethodName(),
+                strategy.getSortMethodName(),
                 totalUsers,
                 totalDrivers,
                 totalPassengers,
-                completedCount,
-                totalUsers - completedCount,
-                strandedCount,
-                matchPercentage,
-                averageUserPreferenceScore,
-                averageCompletedPreferenceScore,
-                averageCarpoolPreferenceScore,
-                totalVehiclesUsed,
-                averageVehicleOccupancy,
-                resourceSavingsPercentage,
-                independentCompletionCount,
-                carpoolCompletionCount,
+                completedUsers,
+                completedDrivers,
+                completedPassengers,
+                soloOnlyDrivers,
+                carpoolDrivers,
+                neverMatchedPassengers,
+                partiallyStrandedPassengers,
                 totalLegsAttempted,
                 totalLegsCompleted,
-                legCompletionPercentage,
-                averageDetourDistance,
-                executionTime,
+                allMatches.size(),
+                totalVehiclesUsed,
+                totalOriginDetour,
+                totalDestDeviation,
+                totalTimeDiff,
+                totalPassengerWaitTime,
+                strategyTimeNs,
+                totalSimTimeMs,
                 allMatches
         );
     }
