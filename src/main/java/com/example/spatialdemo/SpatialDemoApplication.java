@@ -3,24 +3,35 @@ package com.example.spatialdemo;
 import com.example.spatialdemo.model.SimulationMetrics;
 import com.example.spatialdemo.model.User;
 import com.example.spatialdemo.model.VirtualMap;
+import com.example.spatialdemo.service.CsvMetricsExporter;
 import com.example.spatialdemo.service.SimulationService;
 import com.example.spatialdemo.strategy.*;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.ApplicationContext;
 
+import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Scanner;
 
 @SpringBootApplication
 @EnableConfigurationProperties(com.example.spatialdemo.config.SimulationProperties.class)
 public class SpatialDemoApplication implements CommandLineRunner {
 
     private final SimulationService simulationService;
+    private final CsvMetricsExporter csvMetricsExporter;
+    private final ApplicationContext applicationContext;
 
-    public SpatialDemoApplication(SimulationService simulationService) {
+    public SpatialDemoApplication(SimulationService simulationService,
+                                  CsvMetricsExporter csvMetricsExporter,
+                                  ApplicationContext applicationContext) {
         this.simulationService = simulationService;
+        this.csvMetricsExporter = csvMetricsExporter;
+        this.applicationContext = applicationContext;
     }
 
     public static void main(String[] args) {
@@ -67,14 +78,39 @@ public class SpatialDemoApplication implements CommandLineRunner {
         List<User> users = simulationService.generateSyntheticUsers();
         System.out.printf("Population Initialized: [%d Participants with multi-stop itineraries]%n", users.size());
 
+        List<SimulationMetrics> recordedMetrics = new ArrayList<>(strategies.size());
         for (MatchmakingStrategy strategy : strategies) {
             System.out.println();
             SimulationMetrics metrics = simulationService.runSimulation(strategy, users);
+            recordedMetrics.add(metrics);
             printMetrics(metrics);
         }
 
         System.out.println();
-        System.out.println("Simulation complete. You may end the program.");
+        promptCsvExport(props, recordedMetrics);
+
+        System.out.println("Simulation complete. Exiting...");
+        int exitCode = SpringApplication.exit(applicationContext, () -> 0);
+        System.exit(exitCode);
+    }
+
+    private void promptCsvExport(com.example.spatialdemo.config.SimulationProperties props,
+                                 List<SimulationMetrics> recordedMetrics) {
+        System.out.print("Export metrics to CSV? (y/n): ");
+        Scanner scanner = new Scanner(System.in);
+        if (scanner.hasNextLine()) {
+            String input = scanner.nextLine().trim();
+            if (input.equalsIgnoreCase("y") || input.equalsIgnoreCase("yes")) {
+                try {
+                    Path savedPath = csvMetricsExporter.exportToCsv(props, recordedMetrics);
+                    System.out.println("CSV saved to: " + savedPath);
+                } catch (IOException e) {
+                    System.err.println("Failed to write CSV file: " + e.getMessage());
+                }
+            } else {
+                System.out.println("CSV export skipped.");
+            }
+        }
     }
 
     private void printMetrics(SimulationMetrics m) {
